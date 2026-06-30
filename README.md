@@ -1,4 +1,4 @@
-# IRL_SM — Inverse Reinforcement Learning on smart-meter consumption
+# IRL_SM — Inverse Reinforcement Learning on smart-meter consumption for Household Behaviour analysis
 
 Code accompanying a study that applies **Adversarial Inverse Reinforcement Learning
 (AIRL)** to residential electricity smart-meter data in order to learn interpretable
