@@ -1,0 +1,115 @@
+method: bayes
+metric:
+  name: combined_score
+  goal: minimize
+  target: 0.001
+parameters:
+  gamma:
+    values: [0.99]
+  n_steps:
+    values: [256, 512, 1024, 2048]
+  batch_size_ratio:
+    values: [0.25, 0.5, 1.0, 2.0]
+  demo_batch_size:
+    values: [8, 16, 32]
+  demo_minibatch_ratio:
+    values: [0.25, 0.5, 1.0]
+  vf_coef:
+    distribution: uniform
+    min: 0.01
+    max: 2
+  ent_coef:
+    distribution: uniform
+    min: 0.001
+    max: 0.099
+  gen_size:
+    values: [64, 128, 256, 512, 1024]
+  n_epochs:
+    distribution: q_uniform
+    q: 2
+    min: 2 
+    max: 32
+  clip_range:
+    distribution: q_uniform
+    q: 0.2
+    min: 0.1
+    max: 0.5
+  reward_size:
+    values: [32, 64, 128, 256, 512]
+  dropout_prob:
+    distribution: uniform
+    min: 0.1358083118567848
+    max: 0.9
+  clip_range_vf:
+    values: [0.3]
+  max_grad_norm:
+    distribution: uniform
+    min: 0.40800196150787205
+    max: 30
+  obs_log_scale:
+    distribution: uniform
+    min: -11.618996852951607
+    max: -0.7438991008710061
+  disc_lr_warmup:
+    distribution: q_uniform
+    q: 1000
+    min: 1
+    max: 25001
+  training_steps:
+    values: [50000000]
+  noise_log_scale:
+    values: [-4.5]
+  action_scale_step:
+    distribution: q_log_uniform_values
+    q: 50000
+    min: 50000
+    max: 1000000000
+  actions_log_scale:
+    values: [-4.5]
+  gen_learning_rate:
+    distribution: log_uniform_values
+    min: 0.0000078894573600401
+    max: 0.001
+  max_grad_norm_disc:
+    values: 
+      - 10
+  disc_learning_rate_f:
+    distribution: uniform
+    min: 0.000003798022523165515
+    max: 0.00011917478512781553
+  disc_learning_rate_i:
+    distribution: uniform
+    min: 1.0443675904287465e-7
+    max: 0.0000011130251391994282
+  n_disc_updates_per_round:
+    distribution: q_uniform
+    q: 2
+    min: 2
+    max: 96
+  gen_weight_decay:
+    values: [0.0001]
+  disc_weight_decay:
+    values: [0.0001]
+  standardize:
+    distribution: categorical
+    values:
+      - True
+  n_hid_layers:
+    distribution: q_uniform
+    q: 1
+    min: 1
+    max: 3
+  computational_budget:
+    values: [5]
+  use_context_encoder:
+    values:
+      - True
+      - False
+  normalize_input_layer:
+    values: ["batchnorm", "running_norm", "ema_norm", "layer_norm", "none"]
+  disc_activation:
+    values: ["leaky_relu", "elu", "gelu", "silu"]
+  context_embedding_dim:
+    values: [4, 6, 8, 12, 16]
+  context_hid_size:
+    values: [16, 32, 64, 128]

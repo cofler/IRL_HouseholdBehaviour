@@ -1,0 +1,36 @@
+# Direct dependencies of the project scripts.
+# The bundled forks imitation_loc/ and stable_baselines3_loc/ are imported by path
+# (not pip-installed); their additional, pinned dependencies live in their own
+# setup.py files. `reservoir_computing` (used in scripts/smartmeter_clustering.py)
+# is not on PyPI — see the README for its source install.
+
+# --- scientific / data ---
+numpy
+pandas
+scipy
+scikit-learn
+statsmodels
+matplotlib
+seaborn
+xarray
+
+# --- geospatial (cluster maps & context variables) ---
+geopandas
+shapely
+rasterio
+folium
+
+# --- RL / imitation-learning stack required by the forks ---
+torch
+gymnasium
+sacred
+wandb
+ray
+
+# --- utilities ---
+tqdm
+pyyaml
+jsonpickle
+cloudpickle
+holidays
+pycountry

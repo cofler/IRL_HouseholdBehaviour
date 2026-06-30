@@ -1,0 +1,62 @@
+# --- private data & run outputs (never commit) ---
+data/
+output/
+clusters/
+logs/
+rewards/
+cache/
+wandb/
+plots/
+plots_*/
+
+# data / result file types
+*.csv
+*.dta
+*.nc
+*.pkl
+*.pickle
+*.npy
+*.npz
+*.zip
+*.tif
+*.tiff
+*.parquet
+*.snappy.csv
+
+# figures / reports
+*.png
+*.jpg
+*.jpeg
+*.pdf
+*.svg
+*.html
+
+# logs
+*.log
+logs_*.txt
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+
+# --- environments / editors ---
+.venv/
+venv/
+env/
+.idea/
+.vscode/
+.spyproject/
+.spyderproject/
+
+# --- local smoke-test harness (not part of the public release) ---
+run_smoke_tests.sh
+config_smoketest.yaml
+smoke_logs/
+
+# keep the public geo reference shapefile (tracked explicitly)
+!georef/
+!georef/**
