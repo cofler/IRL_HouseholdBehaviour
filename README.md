@@ -144,4 +144,4 @@ private and cannot be redistributed. The scripts expect their inputs under a loc
 `clusters/`, `logs/`, etc.; all of these are git-ignored.
 
 The mapping scripts need municipality boundary shapefiles (e.g. `data/municipalities_map.shp`),
-which are also private data and therefore not bundled here.
+which are open ISTAT data but are not bundled here.
