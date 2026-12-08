@@ -427,8 +427,6 @@ class AdversarialTrainer(base.DemonstrationAlgorithm[types.Transitions]):
                     noisy_done,
                     noisy_log_prob,
                 )
-                
-                print()
 
                 smooth_real = 1 - 0.2/2  # Instead of 1.0
                 smooth_fake = 0.2/2  # Instead of 0.0. Divided by 2 because there are two labels - 0 and 1
@@ -495,9 +493,6 @@ class AdversarialTrainer(base.DemonstrationAlgorithm[types.Transitions]):
             # do gradient step
             self._disc_opt.step()
             self._disc_step += 1
-            
-            for param_group in self._disc_opt.param_groups: 
-                print(f"\n param group lr {param_group['lr']}, disc step {self._disc_step}")
             
             if self._disc_step < self._disc_opt_kwargs['warmup']:
                 frac = self._disc_step/self._disc_opt_kwargs['warmup']

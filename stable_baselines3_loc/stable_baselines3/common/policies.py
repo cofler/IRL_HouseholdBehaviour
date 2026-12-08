@@ -479,6 +479,7 @@ class ActorCriticPolicy(BasePolicy):
         actions_log_scale: float = -5.0,
         obs_log_scale: float = -5.0,
         action_scale_step: int = 1000000,
+        action_scale_max: float = 3.0,
         distribution: str = "Gaussian"
         
     ):
@@ -554,6 +555,12 @@ class ActorCriticPolicy(BasePolicy):
         self.obs_log_scale = th.nn.Parameter(th.tensor(obs_log_scale, dtype=th.float32))
         self.action_scale = 0
         self.action_scale_step = action_scale_step
+        # Ceiling of the action_scale curriculum below. It used to be hardcoded at 3.0,
+        # which is 5/6 of the +/-3.6 action bound the environment declared for 4-hour
+        # data; now that the bound follows the expert action distribution, the caller
+        # scales this with it so the clamp keeps the same share of the action space at
+        # any sampling resolution. The default reproduces the historical value.
+        self.action_scale_max = float(action_scale_max)
 
         self.distribution = distribution
 
@@ -726,7 +733,7 @@ class ActorCriticPolicy(BasePolicy):
         mean_actions = self.action_net(latent_pi)
         if self.iteration == 0:
             self.action_scale = 0.1
-        elif self.iteration % self.action_scale_step == 0 and self.action_scale < 3.0:
+        elif self.iteration % self.action_scale_step == 0 and self.action_scale < self.action_scale_max:
             self.action_scale += 0.05
         
         mean_actions = th.clamp(mean_actions, -self.action_scale, self.action_scale)

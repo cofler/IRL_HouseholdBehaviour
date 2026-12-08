@@ -203,11 +203,16 @@ def get_bill_masks(price_series):
     }
 
 
-def compute_mean_price(df, pod_series, result_stats, standardize):
+def compute_mean_price(df, pod_series, result_stats, standardize, hours_per_step=4.0):
     """
     Compute the consumption-weighted mean price (€/kWh) per billing period.
 
-    mean_price = total_bill_cost_€ / (Σ val_kW × 4 h)
+    mean_price = total_bill_cost_€ / (Σ val_kW × hours_per_step)
+
+    hours_per_step is the physical length of one timestep: 4.0 for the 4-hour cluster
+    files (the default, so existing callers are unchanged) and 1.0 for hourly ones.
+    Passing the wrong one rescales every price by that factor. Callers that have the
+    demonstrations' time axis should derive it with resolution.hours_per_step().
 
     Returns None if 'total_bill_cost' is not in df.
     """
@@ -224,7 +229,7 @@ def compute_mean_price(df, pod_series, result_stats, standardize):
         val  = (df['val']
                 * (result_stats['val']['max'] - result_stats['val']['min'])
                 + result_stats['val']['min'])
-    val_kwh = val.groupby([pod_series, df['total_bill_cost']]).transform('sum') * 4
+    val_kwh = val.groupby([pod_series, df['total_bill_cost']]).transform('sum') * hours_per_step
     val_kwh = val_kwh.replace(0, np.nan)
     return bill / val_kwh
 
@@ -351,6 +356,108 @@ def compute_mc_softmax_pipeline(
     W = _softmax_weights(R_per_obs, float(tau_calib))
     E_e_per_obs = (W * val_sweep_kwh[None, :]).sum(axis=1).astype(np.float32)
     return E_e_per_obs, float(tau_calib), float(tau_iqr), val_sweep_kwh
+
+
+# ---------------------------------------------------------------------------
+# Alternate sweeps for the softmax-optimal-consumption diagnostic:
+#   (a) shrink the val sweep to a local, per-UTCI-bin percentile range of the
+#       actually-observed val distribution instead of the full env bounds
+#       (keeps the probed range on-manifold);
+#   (b) shift the val_lag* features forward the way EnerConsHouse.step()
+#       does, so the hypothetical val is evaluated with a history that is
+#       causally consistent with it, instead of the real observation's
+#       (unrelated) lag history.
+# Both reuse the tau already calibrated by compute_mc_softmax_pipeline — the
+# point is to isolate the effect of the sweep construction, not to
+# recalibrate against a different target.
+# ---------------------------------------------------------------------------
+
+def compute_softmax_local_range_per_obs(
+    obs_np, utci_plot, model, has_context_encoder, val_idx,
+    result_stats, standardize, tau, bins_u,
+    pct_lo=1.0, pct_hi=99.0, min_bin_obs=10,
+    N_VAL_SWEEP=80, batch_size=65536,
+):
+    """
+    Per-observation softmax expectation E[e | s_i] at a fixed tau, with the
+    val sweep range shrunk — per UTCI bin (edges `bins_u`) — to the
+    [pct_lo, pct_hi] percentile range of the REAL val values observed in
+    that bin, instead of the full environment consumption bounds.
+
+    Bins with fewer than `min_bin_obs` observations are left as NaN (too few
+    points for a stable local percentile range).
+
+    Returns
+    -------
+    E_e_per_obs : float32 ndarray (N,) — NaN where the obs's bin was skipped
+    """
+    N = obs_np.shape[0]
+    E_e = np.full(N, np.nan, dtype=np.float32)
+
+    if standardize:
+        real_val_kwh = (obs_np[:, val_idx] * result_stats['val']['std']
+                         + result_stats['val']['mean'])
+    else:
+        real_val_kwh = (obs_np[:, val_idx]
+                         * (result_stats['val']['max'] - result_stats['val']['min'])
+                         + result_stats['val']['min'])
+
+    bin_ids = np.digitize(utci_plot, bins_u) - 1
+    n_bins = len(bins_u) - 1
+    for b in range(n_bins):
+        mask = bin_ids == b
+        n_obs = int(mask.sum())
+        if n_obs < min_bin_obs:
+            continue
+        lo_kwh, hi_kwh = np.percentile(real_val_kwh[mask], [pct_lo, pct_hi])
+        if hi_kwh <= lo_kwh:
+            hi_kwh = lo_kwh + 1e-3
+        if standardize:
+            v_lo = (lo_kwh - result_stats['val']['mean']) / result_stats['val']['std']
+            v_hi = (hi_kwh - result_stats['val']['mean']) / result_stats['val']['std']
+        else:
+            v_lo = (lo_kwh - result_stats['val']['min']) / (result_stats['val']['max'] - result_stats['val']['min'])
+            v_hi = (hi_kwh - result_stats['val']['min']) / (result_stats['val']['max'] - result_stats['val']['min'])
+        E_e[mask] = compute_softmax_e_per_obs(
+            obs_np[mask], model, has_context_encoder, val_idx,
+            v_lo, v_hi, result_stats, standardize, tau,
+            N_VAL_SWEEP=N_VAL_SWEEP, batch_size=batch_size,
+        )
+    return E_e
+
+
+def build_lag_shifted_obs(obs_np, val_idx, lag_idx, result_stats, standardize):
+    """
+    Return a copy of obs_np with the val_lag1..N columns shifted forward one
+    step using the REAL observed history — new_lag1 <- real val, new_lag_k
+    <- real lag_{k-1} for k=2..N — mirroring the FIFO shift register in
+    EnerConsHouse.step(). Each variable is renormalised through its own
+    result_stats entry (val_lag_k is standardised/min-max-scaled independently
+    of val and of the other lags). Independent of the swept val value, so it
+    is computed once and reused for every point of the val sweep.
+
+    lag_idx : list of column indices for val_lag1..val_lagN, in order.
+    """
+    obs_shift = obs_np.copy()
+    if not lag_idx:
+        return obs_shift
+
+    def _renorm(x, from_stats, to_stats):
+        if standardize:
+            kwh = x * from_stats['std'] + from_stats['mean']
+            return (kwh - to_stats['mean']) / to_stats['std']
+        else:
+            kwh = x * (from_stats['max'] - from_stats['min']) + from_stats['min']
+            return (kwh - to_stats['min']) / (to_stats['max'] - to_stats['min'])
+
+    val_stats = result_stats['val']
+    lag_stats = [result_stats[f'val_lag{k}'] for k in range(1, len(lag_idx) + 1)]
+
+    obs_shift[:, lag_idx[0]] = _renorm(obs_np[:, val_idx], val_stats, lag_stats[0])
+    for k in range(1, len(lag_idx)):
+        obs_shift[:, lag_idx[k]] = _renorm(
+            obs_np[:, lag_idx[k - 1]], lag_stats[k - 1], lag_stats[k])
+    return obs_shift
 
 
 def compute_argmax_surface(
@@ -1000,9 +1107,32 @@ def compute_reward_utci_val_surface(all_mean_R, val_sweep_norm, cell_keys,
     return reward_surface, val_sweep_kWh, weight_sum
 
 
+def _normalize_to_range(arr, vmin, vmax):
+    """Min-max normalize `arr` (ndarray or scalar, or None passthrough) against
+    an explicit (vmin, vmax) range. Values outside [vmin, vmax] map outside
+    [0, 1] rather than being clipped — the range is expected to already cover
+    every year that will be plotted on the same axis."""
+    if arr is None:
+        return None
+    _span = (vmax - vmin) or 1.0
+    return (arr - vmin) / _span
+
+
+def _pooled_range(*arrays):
+    """(min, max) pooled across any number of ndarrays (None entries skipped),
+    over finite values only. Returns None if nothing finite is found."""
+    _finite = [a[np.isfinite(a)] for a in arrays if a is not None]
+    _finite = [a for a in _finite if len(a)]
+    if not _finite:
+        return None
+    _all = np.concatenate(_finite)
+    return float(np.nanmin(_all)), float(np.nanmax(_all))
+
+
 def _draw_shift_panel(ax, u_centers, bar_w, mean, baseline, x_range,
                       curve_color, curve_label, baseline_label, ylabel, title,
-                      empirical_mean_kWh=None, ylim=None, se=None):
+                      empirical_mean_kWh=None, ylim=None, se=None,
+                      empirical_label_fmt='Empirical mean consumption = {:.3f} kWh/h'):
     """Draw an absolute-level consumption curve over UTCI with an optional 2021
     baseline and green/red shift bars (bar bottom = baseline, top = current
     level). Shared by the optimal-consumption panel and the empirical-consumption
@@ -1022,7 +1152,7 @@ def _draw_shift_panel(ax, u_centers, bar_w, mean, baseline, x_range,
             zorder=3, label=curve_label)
     if empirical_mean_kWh is not None:
         ax.axhline(empirical_mean_kWh, color='grey', lw=0.8, ls='--',
-                   label=f'Empirical mean consumption = {empirical_mean_kWh:.3f} kWh/h')
+                   label=empirical_label_fmt.format(empirical_mean_kWh))
     ax.set_xlabel('UTCI (°C)', fontsize=8)
     ax.set_ylabel(ylabel, fontsize=8)
     ax.set_title(title, fontsize=8)
@@ -1039,6 +1169,7 @@ def plot_reward_utci_val(bins_u, out_path, utci_hist_data=None,
                          hist_freq_ymax=None,
                          mean_opt_sm=None, empirical_mean_kWh=None,
                          ylim_opt=None, mean_opt_baseline=None, demo_year=None,
+                         opt_level_shift=0.0,
                          emp_mean=None, emp_se=None, ylim_emp=None,
                          mean_emp_baseline=None, emp_month_span=None,
                          also_pdf=False):
@@ -1062,9 +1193,14 @@ def plot_reward_utci_val(bins_u, out_path, utci_hist_data=None,
                         (60 bins); switches the top panel to a normalized-frequency
                         shift-vs-2021 view
     utci_mean_baseline: float or None  — 2021 mean UTCI, marked as a grey line
-    hist_freq_ymax    : float or None  — shared frequency-axis max across years
+    hist_freq_ymax    : float or None  — frequency-axis max, fixed by the
+                        cluster's 2021 run (used as given, headroom included)
     mean_opt_sm       : float ndarray or None  — price-marginalized E[e] vs UTCI
     mean_opt_baseline : float ndarray or None  — 2021 baseline E[e] vs UTCI
+    opt_level_shift   : float  — constant already added to mean_opt_sm so its
+                        observation-weighted mean equals empirical_mean_kWh
+                        (0 = absolute level kept). Only annotates the panel;
+                        mean_opt_sm (and mean_opt_baseline) arrive already shifted.
     empirical_mean_kWh: float or None  — empirical mean (dashed reference line)
     emp_mean / emp_se : float ndarray or None  — empirical <e> mean & SE per bin
     ylim_emp          : (float, float) or None  — empirical-panel y-range
@@ -1118,7 +1254,8 @@ def plot_reward_utci_val(bins_u, out_path, utci_hist_data=None,
                          zorder=3)
             ax_hist.set_ylabel('Frequency', fontsize=8)
             if hist_freq_ymax is not None:
-                ax_hist.set_ylim(0, hist_freq_ymax * 1.1)
+                # Already carries the caller's headroom over the 2021 run.
+                ax_hist.set_ylim(0, hist_freq_ymax)
             ax_hist.legend(fontsize=6, loc='upper right')
         else:
             ax_hist.bar(_hcent, _cur_cnt, width=_hw, color='steelblue',
@@ -1143,14 +1280,25 @@ def plot_reward_utci_val(bins_u, out_path, utci_hist_data=None,
         ax_hist.set_title('UTCI frequency — all PODs, all hours', fontsize=8)
         ax_hist.tick_params(labelsize=7)
 
-    # ── Softmax-optimal consumption vs UTCI (+ shift vs 2021 baseline) ────── #
+    # ── Softmax-optimal consumption vs UTCI (+ shift vs 2021 baseline), ──── #
+    # in kWh/h, already level-shifted onto the empirical mean, on a fixed
+    # [0, 1] kWh/h axis (ylim_opt overrides it).
     if _add_opt:
+        _opt_range = ylim_opt or (0.0, 1.0)
+        _opt_title = ('Mean softmax-optimal consumption vs UTCI '
+                      '(τ_calib, price-weighted, daytime)')
+        if opt_level_shift:
+            _opt_title += (f'\n[level-shifted {opt_level_shift:+.3f} '
+                           'kWh/h onto the empirical mean]')
         _draw_shift_panel(
-            ax_opt, u_centers, _bar_w, mean_opt_sm, mean_opt_baseline, _x_range,
+            ax_opt, u_centers, _bar_w, np.asarray(mean_opt_sm, dtype=float),
+            (None if mean_opt_baseline is None
+             else np.asarray(mean_opt_baseline, dtype=float)), _x_range,
             curve_color='#4B0082', curve_label='Optimal consumption',
-            baseline_label='consumption 2021 baseline', ylabel='Mean consumption (kWh/h)',
-            title='Mean softmax-optimal consumption vs UTCI (τ_calib, price-weighted, daytime)',
-            empirical_mean_kWh=empirical_mean_kWh, ylim=(0, 1), se=None,
+            baseline_label='consumption 2021 baseline',
+            ylabel='Mean consumption (kWh/h)',
+            title=_opt_title,
+            empirical_mean_kWh=empirical_mean_kWh, ylim=_opt_range, se=None,
         )
 
     # ── Empirical consumption vs UTCI (+ shift vs 2021 baseline) ──────────── #

@@ -25,7 +25,12 @@ plt.rcParams["font.serif"] = ["Cambria", "Times New Roman", "DejaVu Serif"]
 from pathlib import Path
 from imitation_loc.src.imitation.data.types import Trajectory
 import argparse
+import cyclic_encoding
 from demonstrations_to_airl import demonstrations_to_airl
+from resolution import (describe as _describe_resolution,
+                        hours_per_step as _hours_per_step,
+                        infer_steps_per_day as _infer_steps_per_day,
+                        spread_ratio as _spread_ratio)
 import re
 import json as _json
 import pickle
@@ -202,6 +207,15 @@ time_rows = result_list[1]
 time_rows_stats = result_list[2]
 result_stats = result_list[3]
 original_bounds = result_list[4]
+
+# --- Sampling resolution -------------------------------------------------------
+# Every energy figure below turns a sum of per-step `val` (a mean power in kWh/h)
+# into kWh, which needs the physical step length, not the 4 h this script used to
+# assume. Deriving it from the demonstrations' own time axis keeps 4-hour runs
+# identical (HOURS_PER_STEP == 4.0) and makes hourly cluster files correct.
+STEPS_PER_DAY = _infer_steps_per_day(demonstrations.columns)
+HOURS_PER_STEP = _hours_per_step(STEPS_PER_DAY)
+print(f"[resolution] {_describe_resolution(STEPS_PER_DAY)}")
 # Override UTCI plot range to cover the full thermal-stress spectrum
 original_bounds['UTCI']['min'] = 0
 original_bounds['UTCI']['max'] = 50
@@ -370,8 +384,10 @@ if _period_match:
     else:
         print("[contract_type] WIP or dem file not found — skipping contract-type split.")
 
-# Consumption-weighted mean price (€/kWh) per billing period
-_samp_mean_price = compute_mean_price(d_to_samp, _samp_pod, result_stats, standardize)
+# Consumption-weighted mean price (€/kWh) per billing period — cleaner price
+# signal than total_bill_cost which conflates price and consumption scale.
+_samp_mean_price = compute_mean_price(d_to_samp, _samp_pod, result_stats, standardize,
+                                      hours_per_step=HOURS_PER_STEP)
 if _samp_mean_price is not None:
     print(f"[mean_price] range: {_samp_mean_price.min():.4f} .. {_samp_mean_price.max():.4f} €/kWh")
 else:
@@ -919,7 +935,8 @@ if not args.skip_policy and _policy_path and os.path.exists(_policy_path) and _s
     from environment import EnerConsHouse as _EnerConsHouse
     import gymnasium as _gym
     from scipy.stats import wasserstein_distance as _wasserstein, ks_2samp as _ks_2samp
-    from hyperparameter_evaluation import temporal_correlation as _temporal_correlation
+    from hyperparameter_evaluation import (temporal_correlation as _temporal_correlation,
+                                          REFERENCE_MAX_W_DIST as _REFERENCE_MAX_W_DIST)
 
     _EVAL_SEED = 42
     _env_id_ev = "gymnasium_env/EnerConsHouse-v0"
@@ -1025,20 +1042,33 @@ if not args.skip_policy and _policy_path and os.path.exists(_policy_path) and _s
     _w_dist_ev   = _wasserstein(_gen_cons_kw_flat_ev, _exp_cons_kw_flat_ev)
     _ks_result_ev = _ks_2samp(_exp_acts_kw_flat_ev, _gen_acts_kw_flat_ev)
     _ks_stat_ev   = _ks_result_ev.statistic  # D-statistic ∈ [0,1], matches training formula
-    _cons_err_ev = 4 * abs(
+    # Mirrors hyperparameter_evaluation.evaluate_hyperparams, including its
+    # resolution scaling: per-step sums become kWh via HOURS_PER_STEP, the temporal
+    # correlation is taken on 4-hour reference blocks, and the Wasserstein ceiling
+    # follows the spread of `val` relative to those blocks. All three are no-ops on
+    # 4-hour data, so this reproduces the score the sweep logged.
+    _cons_err_ev = HOURS_PER_STEP * abs(
         np.sum(_gen_cons_kw_flat_ev) / (len(_gen_cons_kw_flat_ev) / _ep_len_ev) -
         np.sum(_exp_cons_kw_flat_ev) / (len(_exp_cons_kw_flat_ev) / _ep_len_ev)
     )
-    _tcorr_4h_ev, _tcorr_daily_ev = _temporal_correlation(
-        _gen_cons_kw_flat_ev, _exp_cons_kw_flat_ev, _ep_len_ev
+    _tcorr_4h_ev, _tcorr_daily_ev, _tcorr_native_ev = _temporal_correlation(
+        _gen_cons_kw_flat_ev, _exp_cons_kw_flat_ev, _ep_len_ev,
+        steps_per_day=STEPS_PER_DAY
     )
-    _combined_ev = (
-        0.30 * _w_dist_ev / 2.5 +
+    _exp_by_ep_ev = _exp_cons_kw_flat_ev[
+        :(len(_exp_cons_kw_flat_ev) // _ep_len_ev) * _ep_len_ev].reshape(-1, _ep_len_ev)
+    _max_w_dist_ev = _REFERENCE_MAX_W_DIST * _spread_ratio(_exp_by_ep_ev, STEPS_PER_DAY)
+    # Two scores, differing only in which profile correlation fills the 0.2 slot:
+    # the 4-hour reference blocks (the sweep's objective) and the data's own per-step
+    # profile. Identical on 4-hour data; on hourly data the _1h one is the stricter.
+    _shared_ev = (
+        0.30 * _w_dist_ev / _max_w_dist_ev +
         0.20 * _cons_err_ev / 1000 +
         0.15 * _ks_stat_ev +
-        0.20 * (1 - max(_tcorr_4h_ev, 0)) +
         0.15 * (1 - max(_tcorr_daily_ev, 0))
     )
+    _combined_ev    = _shared_ev + 0.20 * (1 - max(_tcorr_4h_ev, 0))
+    _combined_1h_ev = _shared_ev + 0.20 * (1 - max(_tcorr_native_ev, 0))
 
     # ── Coverage analysis ────────────────────────────────────────────────── #
     import pandas as _pd_cov
@@ -1092,7 +1122,10 @@ if not args.skip_policy and _policy_path and os.path.exists(_policy_path) and _s
     print(f"  Consumption error:        {_cons_err_ev:.2f} kWh")
     print(f"  Temporal corr 4h:         {_tcorr_4h_ev:.4f}")
     print(f"  Temporal corr daily:      {_tcorr_daily_ev:.4f}")
+    print(f"  Temporal corr native:     {_tcorr_native_ev:.4f} "
+          f"(per-step, {STEPS_PER_DAY}/day; drives the 1h score)")
     print(f"  Combined score:           {_combined_ev:.4f}")
+    print(f"  Combined score (1h):      {_combined_1h_ev:.4f}")
 
     # Write metrics summary file
     with open(f"{_out_folder}/metrics_summary{_rsuf}.txt", 'w') as _mf:
@@ -1145,7 +1178,11 @@ if not args.skip_policy and _policy_path and os.path.exists(_policy_path) and _s
         _mf.write(f"Consumption error:                  {_cons_err_ev:.2f} kWh\n")
         _mf.write(f"Temporal correlation 4h:            {_tcorr_4h_ev:.4f}\n")
         _mf.write(f"Temporal correlation daily:         {_tcorr_daily_ev:.4f}\n")
-        _mf.write(f"Combined score:                     {_combined_ev:.4f}\n\n")
+        _mf.write(f"Temporal correlation native:        {_tcorr_native_ev:.4f}\n")
+        _mf.write(f"Steps per day:                      {STEPS_PER_DAY}\n")
+        _mf.write(f"Wasserstein ceiling used:           {_max_w_dist_ev:.4f}\n")
+        _mf.write(f"Combined score:                     {_combined_ev:.4f}\n")
+        _mf.write(f"Combined score (1h):                {_combined_1h_ev:.4f}\n\n")
 
         if _bill_col in d_to_samp.columns and _samp_mean_price is not None:
             _mf.write(f"TAU CALIBRATION (softmax temperature)\n{'-'*40}\n")

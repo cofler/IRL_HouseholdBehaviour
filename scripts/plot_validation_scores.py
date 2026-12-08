@@ -7,9 +7,13 @@ divider between years), and the periods carry data -- for every period, 3 dots
 (one per cluster: 1, 9, 2) placed at the combined-score value.
 
     Training dots   (circles)  : real scores from the sweep results.
-    Validation dots (triangles): retrain-validation scores (apr2w / aug2w, 2021 &
-                                 2022 only; smart-meter data ends Jul 2023, so 2023
-                                 has no validation).
+    Validation dots (triangles): out-of-distribution validation scores (apr2w /
+                                 aug2w, 2021 & 2022 only; smart-meter data ends
+                                 Jul 2023, so 2023 has no validation).
+    In-distribution (hollow triangles): held-out pods of the training cluster,
+                                 drawn inside the training window.
+
+All validation values are entered by hand in VAL_* / INDIST_* below.
 
 Faint background shading marks the period regions (green = training, light blue =
 validation).
@@ -26,6 +30,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
+import matplotlib.transforms as mtransforms
 from matplotlib.lines import Line2D
 from matplotlib.legend_handler import HandlerLine2D, HandlerTuple
 from matplotlib.patches import Patch
@@ -50,17 +55,17 @@ class _DropHandlerLine2D(HandlerLine2D):
         return artists
 
 # ─────────────────────────────────────────────────────────────────────────────
-# DATA  — Training scores are sweep results; validation scores are retrain-
-#         validation results (summarize_retrain_validation.py).
+# DATA  — Training scores are sweep results; validation scores are copied by
+#         hand from the validation logs.
 # ─────────────────────────────────────────────────────────────────────────────
 YEARS = [2021, 2022, 2023]
 CLUSTER_ORDER = [2, 8, 9, 1]             # left→right dodge order at each period
 
 # Real training combined scores (sweep results): {year: {cluster: score}}
 TRAIN_SCORES = {
-    2021: {1: 0.1976, 8: 0.1798, 2: 0.2144, 9: 0.2504 },
-    2022: {1: 0.2411, 8: 0.1959, 2: 0.2031, 9: 0.1906},
-    2023: {1: 0.2622, 8: 0.1837, 2: 0.2247, 9: 0.1914},
+    2021: {1: 0.1488, 8: 0.1221, 2: 0.1807, 9: 0.2174},
+    2022: {1: 0.1740, 8: 0.0993, 2: 0.1488, 9: 0.1646},
+    2023: {1: 0.1719, 8: 0.1357, 2: 0.2011, 9: 0.1788},
 }
 
 TRAIN_WASSERSTEIN_DISTANCE = {
@@ -70,28 +75,41 @@ TRAIN_WASSERSTEIN_DISTANCE = {
 
 }
 
-# Validation combined scores from retrain validation: {(period, year): {cluster: score}}.
-# Only 2021 & 2022 (no smart-meter data past Jul 2023). Source: summarize_retrain_validation.py
-# (columns: cluster, year, period, combined_score).
-df = pd.read_csv("summary_retrain_val.csv")
+# Out-of-distribution validation (filled triangles): {(period, year): {cluster: value}},
+# period 'apr2w' (Apr 17-30) or 'aug2w' (Aug 1-14). Filled in by hand from the
+# first metrics summary block of each validation log. Use the TRAINING cluster
+# numbering (1, 2, 8, 9): the retrain-validation runs numbered training cluster 8
+# as 9 and training cluster 9 as 10. Entries left as None are not drawn; a year
+# with no values at all gets no validation band.
+VAL_SCORES = {
+    ('apr2w', 2021): {1: 0.3706, 8: 0.3834, 2: 0.4087, 9: 0.3857},
+    ('aug2w', 2021): {1: 0.3712, 8: 0.1519, 2: 0.2145, 9: 0.3292},
+    ('apr2w', 2022): {1: 0.3746, 8: 0.3738, 2: 0.404, 9: 0.3754},
+    ('aug2w', 2022): {1: 0.3709, 8: 0.1805, 2: 0.378, 9: 0.3336},
+}
 
-# The retrain-validation run renumbered clusters: its cluster 9 is training
-# cluster 8 (urban intermediate) and its cluster 10 is training cluster 9
-# (urban low). Clusters 1 & 2 are unchanged. Remap to the training numbering
-# so validation lines up with TRAIN_* and the color/name maps.
-VAL_CLUSTER_REMAP = {9: 8, 10: 9}
-df["cluster"] = df["cluster"].replace(VAL_CLUSTER_REMAP)
+VAL_WASSERSTEIN = {
+    ('apr2w', 2021): {1: None, 8: None, 2: None, 9: None},
+    ('aug2w', 2021): {1: None, 8: None, 2: None, 9: None},
+    ('apr2w', 2022): {1: None, 8: None, 2: None, 9: None},
+    ('aug2w', 2022): {1: None, 8: None, 2: None, 9: None},
+}
 
-# Build the nested dictionaries: {(period, year): {cluster: value}}
-def _nested(col):
-    return (
-        df.groupby(["period", "year"])
-          .apply(lambda g: dict(zip(g["cluster"], g[col])))
-          .to_dict()
-    )
+# In-distribution validation: the training policy scored on the held-out pods of
+# its own training cluster (IN-DISTRIBUTION VALIDATION METRICS SUMMARY block of
+# the validate_period.py log). Drawn as hollow triangles
+# inside the training window. Years/clusters left out (or None) are not drawn.
+INDIST_SCORES = {
+    2021: {1: 0.362, 8: 0.1464, 2: 0.2191, 9: 0.2254},
+    2022: {1: 0.238, 8: 0.1162, 2: 0.2092, 9: 0.1789},
+    2023: {1: 0.202, 8: 0.1737, 2: 0.2227, 9: 0.2501},
+}
 
-VAL_SCORES = _nested("combined_score")
-VAL_WASSERSTEIN = _nested("wasserstein_distance")
+INDIST_WASSERSTEIN = {
+    2021: {1: None, 8: None, 2: None, 9: None},
+    2022: {1: None, 8: None, 2: None, 9: None},
+    2023: {1: None, 8: None, 2: None, 9: None},
+}
 
 # Canonical cluster colors (matching the cluster-comparison figures).
 CLUSTER_COLORS = {
@@ -126,13 +144,20 @@ MONTH_TICKS = [4, 5, 6, 7, 8]        # Apr..Aug ticks (placed on the 15th, all i
 # Place the numeric value annotation above (True) or below (False) each marker.
 # ANNOTATE_ABOVE is the default for every marker; ANNOTATE_ABOVE_OVERRIDE lets you
 # flip individual markers, keyed by (year, period, cluster). 'period' is one of
-# 'train' / 'apr2w' / 'aug2w'. Any marker not listed uses ANNOTATE_ABOVE.
+# 'train' / 'apr2w' / 'aug2w' / 'indist'. Any marker not listed uses ANNOTATE_ABOVE
+# ('indist' markers use ANNOTATE_ABOVE_INDIST, so they don't collide with the
+# training labels right next to them).
 # Example: (2021, 'train', 9): False  -> put 2021 training cluster-9 label below.
 ANNOTATE_ABOVE = True
+ANNOTATE_ABOVE_INDIST = False
 ANNOTATE_ABOVE_OVERRIDE = {(2021, "apr2w", 8): False, (2021, "train", 1): False, (2021, "aug2w", 1): False,
                            (2022, "apr2w", 2): False, (2022, "train", 9): False, (2022, "train", 2): False,
-                           (2022, "aug2w", 9): False, (2023, "train", 8): False, (2023, "train", 2): False
+                           (2022, "aug2w", 9): False, (2023, "train", 8): False, (2023, "train", 2): False,
+                           (2021, "apr2w", 1): False, (2021, "train", 9): False, (2021, "indist", 9): True,
+                           (2021, "indist", 8): True, (2022, "indist", 8): True, (2022, "apr2w", 8): False,
+                            (2023, "train", 2): False, (2023, "indist", 1): True
 }
+
 
 
 def _to_rgba_safe(c):
@@ -176,11 +201,18 @@ def _window_center(s, e):
     return s + (e - s) / 2
 
 
-def make_figure(train_data, val_data, ylabel, title, out_path):
+def make_figure(train_data, val_data, indist_data, ylabel, title, out_path):
     """Build one period/cluster dot figure for the given metric and save it."""
     colors = {c: _to_rgba_safe(CLUSTER_COLORS[c]) for c in CLUSTER_ORDER}
+    # Drop unfilled (None) entries so they are neither drawn nor counted in the
+    # y-limits; a validation window with nothing filled in is dropped entirely.
+    def _filled(data):
+        out = {k: {c: v for c, v in d.items() if v is not None} for k, d in data.items()}
+        return {k: d for k, d in out.items() if d}
+    val_data = _filled(val_data)
+    indist_data = _filled(indist_data)
 
-    fig, ax = plt.subplots(figsize=(14, 3.6 * 1.4))
+    fig, ax = plt.subplots(figsize=(14, 14))
 
     # ── Faint region shading (train green / validation blue) ────────────────
     # Validation bands only for years that actually have validation (2021 & 2022;
@@ -202,12 +234,16 @@ def make_figure(train_data, val_data, ylabel, title, out_path):
         ax.axvline(x_div, color='0.6', linestyle='--', linewidth=1.0, zorder=1)
 
     # ── Dots: 3 clusters per (year, period) ─────────────────────────────────
-    def plot_dots(y, period, scores, marker):
-        s, e = windows_for_year(y)[period]
+    def plot_dots(y, period, scores, marker, hollow=False):
+        # In-distribution points live in the training window, next to their
+        # training circle (+4 days).
+        s, e = windows_for_year(y)['train' if period == 'indist' else period]
         cx = to_x(_window_center(s, e))
         clust_order = CLUSTER_ORDER
         if period == 'train':
             dodge_days = {1: +5, 8: -15, 9: -5, 2: +15}
+        elif period == 'indist':
+            dodge_days = {1: +9, 8: -11, 9: -1, 2: +19}
         elif period == "aug2w":
             dodge_days = {1: +6, 8: -2, 9: -6, 2: -0.5}
         else:
@@ -220,9 +256,14 @@ def make_figure(train_data, val_data, ylabel, title, out_path):
 
             x = cx + dodge_days[c]
 
-            ax.scatter(x, score, s=70, marker=marker, color=colors[c],
-                       edgecolor='black', linewidth=0.5, zorder=4)
-            above = ANNOTATE_ABOVE_OVERRIDE.get((y, period, c), ANNOTATE_ABOVE)
+            if hollow:
+                ax.scatter(x, score, s=70, marker=marker, facecolors='none',
+                           edgecolors=[colors[c]], linewidths=1.8, zorder=4)
+            else:
+                ax.scatter(x, score, s=70, marker=marker, color=colors[c],
+                           edgecolor='black', linewidth=0.5, zorder=4)
+            default_above = ANNOTATE_ABOVE_INDIST if period == 'indist' else ANNOTATE_ABOVE
+            above = ANNOTATE_ABOVE_OVERRIDE.get((y, period, c), default_above)
             if above:
                 y_off, va = 6, 'bottom'
             else:
@@ -238,6 +279,9 @@ def make_figure(train_data, val_data, ylabel, title, out_path):
     # Validation (triangles): 2021 & 2022 only.
     for (period, y), scores in val_data.items():
         plot_dots(y, period, scores, marker='^')
+    # In-distribution validation (hollow triangles): held-out pods, training period.
+    for y, scores in indist_data.items():
+        plot_dots(y, 'indist', scores, marker='^', hollow=True)
 
     # ── X axis: month ticks within each segment + year labels ───────────────
     xticks, xticklabels = [], []
@@ -255,8 +299,11 @@ def make_figure(train_data, val_data, ylabel, title, out_path):
     for i, y in enumerate(YEARS):
         w = _seg_width(y)
         x_center = i * (w + GAP_DAYS) + w / 2.0
-        ax.text(x_center, -0.12, str(y), transform=trans,
-                ha='center', va='top', fontsize=15)
+        # Offset in points below the axis (not in axes fraction), so the gap under
+        # the month ticks doesn't grow with the figure height.
+        ax.annotate(str(y), (x_center, 0), xycoords=trans,
+                    xytext=(0, -34), textcoords='offset points',
+                    ha='center', va='top', fontsize=15)
 
     # Limit x to the union of segments (drop dead space at the ends).
     last = len(YEARS) - 1
@@ -266,6 +313,7 @@ def make_figure(train_data, val_data, ylabel, title, out_path):
     # ── Y axis ───────────────────────────────────────────────────────────────
     all_scores = [v for d in train_data.values() for v in d.values()]
     all_scores += [v for d in val_data.values() for v in d.values()]
+    all_scores += [v for d in indist_data.values() for v in d.values()]
     lo, hi = min(all_scores), max(all_scores)
     pad = 0.10 * (hi - lo)
     ax.set_ylim(lo - pad, hi + 2.2 * pad)   # extra headroom for value annotations
@@ -277,13 +325,21 @@ def make_figure(train_data, val_data, ylabel, title, out_path):
     # then its region color box — circle + green = training, triangle + blue.
     train_marker = Line2D([0], [0], marker='o', linestyle='none', color='0.7', markersize=9)
     val_marker = Line2D([0], [0], marker='^', linestyle='none', color='0.7', markersize=9)
+    indist_marker = Line2D([0], [0], marker='^', linestyle='none', markersize=9,
+                           markerfacecolor='none', markeredgecolor='0.5',
+                           markeredgewidth=1.5)
     train_key = (train_marker, Patch(facecolor=C_TRAIN, alpha=0.18))
     val_key = (val_marker, Patch(facecolor=C_VAL, alpha=0.25))
+    indist_key = (indist_marker, Patch(facecolor=C_TRAIN, alpha=0.18))
+    handles, labels = [train_key, val_key], ['Training', 'OOD test']
+    if indist_data:
+        handles.append(indist_key)
+        labels.append('Held-out test')
     _drop = _DropHandlerLine2D(drop=1.0)
     leg_main = ax.legend(
-        handles=[train_key, val_key], labels=['Training', 'Validation'],
+        handles=handles, labels=labels,
         handler_map={tuple: HandlerTuple(ndivide=2, pad=0.4),
-                     train_marker: _drop, val_marker: _drop},
+                     train_marker: _drop, val_marker: _drop, indist_marker: _drop},
         loc='upper left', framealpha=0.9, fontsize=15,
         handlelength=4.0, handleheight=1.3, handletextpad=0.8)
     ax.add_artist(leg_main)  # keep this legend when the cluster legend is added
@@ -296,7 +352,10 @@ def make_figure(train_data, val_data, ylabel, title, out_path):
         for c in CLUSTER_ORDER
     ]
     ax.legend(handles=cluster_handles, loc='upper center',
-              bbox_to_anchor=(0.5, -0.18), ncol=4, frameon=False, fontsize=15)
+              bbox_to_anchor=(0.5, 0),
+              bbox_transform=mtransforms.offset_copy(ax.transAxes, fig=fig, y=-52,
+                                                     units='points'),
+              ncol=4, frameon=False, fontsize=15)
 
     ax.set_title(title)
 
@@ -322,11 +381,11 @@ def main():
                         help='Output PNG path for the Wasserstein-distance figure')
     args = parser.parse_args()
 
-    make_figure(TRAIN_SCORES, VAL_SCORES,
+    make_figure(TRAIN_SCORES, VAL_SCORES, INDIST_SCORES,
                 ylabel='Combined Metric',
-                title='AIRL Combined Metric in Testing and Validation',
+                title='AIRL Combined Metric in Testing and Training',
                 out_path=args.out)
-    make_figure(TRAIN_WASSERSTEIN_DISTANCE, VAL_WASSERSTEIN,
+    make_figure(TRAIN_WASSERSTEIN_DISTANCE, VAL_WASSERSTEIN, INDIST_WASSERSTEIN,
                 ylabel='Wasserstein Distance',
                 title='AIRL Wasserstein Distance in Testing and Validation',
                 out_path=args.out_wasserstein)

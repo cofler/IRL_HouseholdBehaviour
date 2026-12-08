@@ -3,6 +3,7 @@ import os
 import pickle
 import shutil
 import datetime
+import json
 import numpy as np
 import pandas as pd
 import math
@@ -18,9 +19,17 @@ from stable_baselines3_loc.stable_baselines3.common.evaluation import evaluate_p
 from read_logger import parse_training_logs
 from hyperparameter_evaluation import evaluate_hyperparams
 from ppo_sample_extractor import extract_ppo_samples, plot_ppo_samples
-from demonstrations_to_airl import demonstrations_to_airl
+from demonstrations_to_airl import (demonstrations_to_airl, build_trajectories_from_result,
+                                    pod_ids_from_file, normalize_pod_id)
+# matplotlib.use('Qt5Agg')
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-from environment import EnerConsHouse
+from environment import EnerConsHouse, LEGACY_ACTION_BOUND
+from resolution import describe as describe_resolution, scale_gamma
+
+# Historical ceiling of the action_scale curriculum in the vendored PPO policy,
+# paired with environment.LEGACY_ACTION_BOUND: the ratio between them is what is
+# preserved when the environment widens its action space.
+LEGACY_ACTION_SCALE_MAX = 3.0
 import gymnasium as gym
 import cyclic_encoding 
 import wandb
@@ -90,6 +99,25 @@ parser.add_argument('--sweep_count', type=int, default=None,
     help='Max sweep trials to run (None = unlimited). Set to e.g. 5 for ablation runs.')
 parser.add_argument('--wandb_group', type=str, default=None,
     help='WandB group name for tagging ablation runs (e.g. ablation_utci)')
+parser.add_argument('--n_lags', type=int, default=None,
+    help='Number of val history lags (val_lag1..N). Default None infers from the data '
+         'resolution to preserve a 16h history horizon (4 at 4h, 16 at hourly).')
+parser.add_argument('--legacy_obs_order', action='store_true',
+    help='Reproduce the historical trajectory obs layout (time features before UTCI24, '
+         'mismatching EnerConsHouse). Intended only for bit-compatible reruns of 4h experiments.')
+parser.add_argument('--legacy_bounds', action='store_true',
+    help='Pin the environment to the historical +/-3 sigma consumption clip and +/-3.6 '
+         'action bound instead of widening them to cover the expert distribution. '
+         'Intended only for bit-compatible reruns of 4h experiments.')
+parser.add_argument('--legacy_gamma', action='store_true',
+    help='Use the swept gamma per step instead of rescaling it to the 4-hour physical '
+         'discount horizon. No effect on 4-hour data; on hourly data it shortens the '
+         'horizon 4x. Intended only for bit-compatible reruns.')
+parser.add_argument('--holdout_frac', type=float, default=0.10,
+    help='Fraction of pods held out of training for out-of-sample validation. '
+         'The same deterministic split is saved per run for validate_period*.py. Set 0 to disable.')
+parser.add_argument('--holdout_seed', type=int, default=42,
+    help='RNG seed for the deterministic pod hold-out split.')
 args = parser.parse_args()
 sweep_id = args.sweep_id
 print(f'sweep_id {sweep_id}')
@@ -142,51 +170,81 @@ ACTIVATION_MAP = {
 }
 
 
-def _build_trajectories_from_result(result, time_rows, excluded_vars=None):
-    """Build AIRL Trajectory objects from a single demonstrations_to_airl result."""
-    if excluded_vars:
-        mask = ~result.index.get_level_values('variable').isin(excluded_vars)
-        result = result[mask]
-    trajectories = []
-    col_indexes = range(0, len(result.iloc[0]))
-    demo_len = result.index.get_level_values('variable').nunique()
-    for i in range(1, int(len(result) / demo_len)):
-        demo = result.iloc[i*demo_len:(i+1)*demo_len, :].reset_index(drop=True)
-        demo.columns = col_indexes
-        demo = pd.concat([demo.iloc[:6], time_rows.T, demo.iloc[6:]])
-        actions = demo.iloc[0].diff().iloc[1:].to_numpy()
-        actions = actions.reshape((len(actions), 1))
-        demo = np.array(demo.to_numpy(), dtype=float)
-        actions = np.array(actions, dtype=float)
-        trajectories.append(Trajectory(obs=demo.T, acts=actions,
-                            infos=actions.flatten(), terminal=True))
-    return trajectories
+# _build_trajectories_from_result has moved to demonstrations_to_airl.build_trajectories_from_result
+def _usable_holdout_pods(holdout_pods, val_paths):
+    """Held-out pods that actually exist in the validation period's cluster files.
+
+    The hold-out is drawn from the training period; a different period may cover a
+    different pod population. Returns None (= use every pod) when the intersection is
+    empty, so a period mismatch degrades to an in-sample check instead of killing the
+    sweep trial with a ValueError from demonstrations_to_airl.
+    """
+    if not holdout_pods:
+        return None
+    val_pods = set()
+    for p in val_paths:
+        try:
+            val_pods.update(pod_ids_from_file("data/" + p))
+        except (OSError, ValueError) as e:
+            print(f"[holdout] WARNING: could not read pod ids from data/{p}: {e}")
+            return None
+    usable = {normalize_pod_id(p) for p in holdout_pods} & val_pods
+    if not usable:
+        print(f"[holdout] WARNING: none of the {len(holdout_pods)} held-out pods appear in "
+              f"{', '.join(val_paths)}; validating on the whole validation cluster instead "
+              f"(this is NOT a household-level out-of-sample test).")
+        return None
+    if len(usable) < len(holdout_pods):
+        print(f"[holdout] {len(usable)}/{len(holdout_pods)} held-out pods are present in the "
+              f"validation period; validating on those.")
+    return usable
 
 
-def validate_on_period(learner, val_paths, standardize, pun_data=None):
-    """Evaluate the trained policy on an out-of-sample validation period."""
+def validate_on_period(learner, val_paths, standardize, pun_data=None, holdout_pods=None,
+                       env_bounds=None):
+    """Evaluate the trained policy on an out-of-sample validation period.
+
+    env_bounds pins the validation env to the training run's observation/action
+    space. Without it the env would derive its own from the validation period's
+    expert distribution, and the policy would be scored in a space it was never
+    trained in.
+    """
+    holdout_pods = _usable_holdout_pods(holdout_pods, val_paths)
     val_result_list = demonstrations_to_airl(["data/" + p for p in val_paths], standardize,
-                                             pun_data=pun_data)
+                                             pun_data=pun_data, n_lags=args.n_lags,
+                                             keep_pods=holdout_pods)
     val_result      = val_result_list[0]
     val_time_rows   = val_result_list[1]
-    val_trajectories = _build_trajectories_from_result(val_result, val_time_rows, args.excluded_vars)
+
+    val_trajectories = build_trajectories_from_result(val_result, val_time_rows, args.excluded_vars,
+                                                      legacy_obs_order=args.legacy_obs_order,
+                                                      skip_first_pod=False)
     for _extra_result, _extra_time_rows in val_result_list[5]:
-        val_trajectories.extend(_build_trajectories_from_result(_extra_result, _extra_time_rows, args.excluded_vars))
+        val_trajectories.extend(build_trajectories_from_result(_extra_result, _extra_time_rows, args.excluded_vars,
+                                                               legacy_obs_order=args.legacy_obs_order,
+                                                               skip_first_pod=False))
     print(f"Validation trajectories: {len(val_trajectories)}")
     val_env_id = "gymnasium_env/EnerConsHouse-val-v0"
+    # Drop any registration left by an earlier sweep trial: its kwargs carry that
+    # trial's `standardize` / excluded_vars / pod filter, which need not match this one.
+    gym.registry.pop(val_env_id, None)
     try:
         gym.register(
             id=val_env_id,
             entry_point=EnerConsHouse,
             nondeterministic=True,
             max_episode_steps=val_time_rows.shape[0],
-            kwargs={"demonstrationsPath": "data/" + val_paths[0], "standardize": standardize,
-                    "pun_data": pun_data,
+            kwargs={"demonstrationsPath": ["data/" + p for p in val_paths], "standardize": standardize,
+                    "pun_data": pun_data, "n_lags": args.n_lags,
+                    "keep_pods": holdout_pods,
+                    "legacy_bounds": args.legacy_bounds,
+                    "bounds_override": env_bounds,
                     "excluded_context_vars": [v for v in args.excluded_vars if v not in ('UTCI', 'UTCI24')],
                     "excluded_dynamic_vars": [v for v in args.excluded_vars if v in ('UTCI', 'UTCI24')]},
         )
-    except Exception:
-        pass  # already registered in a prior run of the same process
+    except Exception as _e:
+        print(f"[WARN] could not (re-)register {val_env_id}: {_e}")
+
     val_venv = make_vec_env(
         val_env_id,
         rng=np.random.default_rng(42),
@@ -241,7 +299,7 @@ def train(config = None):
     clip_range_vf = config.clip_range_vf
     gen_learning_rate = config.gen_learning_rate
     gen_weight_decay = config.gen_weight_decay
-    gamma = config.gamma
+    gamma_per_step = config.gamma
     clip_range = config.clip_range
     obs_log_scale = config.obs_log_scale
     actions_log_scale = config.actions_log_scale
@@ -265,20 +323,53 @@ def train(config = None):
     use_context_encoder = getattr(config, 'use_context_encoder', False) 
     context_embedding_dim = config.context_embedding_dim
     context_hid_size = config.context_hid_size
-    n_dynamic_features = 12
-    # Load all periods together so normalization stats are computed from combined data
+
+    # Load all periods together so normalization stats are computed from combined data.
+    # A deterministic fraction of pods is held out of training (holdout_role='train'),
+    # so validate_period*.py can later evaluate on truly unseen pods.
     result_list = demonstrations_to_airl(["data/" + p for p in args.input], standardize,
-                                         pun_data=pun_daily)
+                                         pun_data=pun_daily, n_lags=args.n_lags,
+                                         holdout_frac=args.holdout_frac if args.holdout_frac > 0 else None,
+                                         holdout_seed=args.holdout_seed, holdout_role='train')
+    _train_meta = result_list[6] if len(result_list) > 6 else {}
+    holdout_pods = _train_meta.get('holdout_pods') or set()
     result = result_list[0]
     time_rows = result_list[1]
     demo_len = result.index.get_level_values('variable').nunique()  # Dynamic: number of unique variables
-    trajectories = _build_trajectories_from_result(result, time_rows, args.excluded_vars)
+
+    trajectories = build_trajectories_from_result(result, time_rows, args.excluded_vars,
+                                                  legacy_obs_order=args.legacy_obs_order)
+
     # Extra periods (already normalized with combined stats, returned by demonstrations_to_airl)
     for _extra_result, _extra_time_rows in result_list[5]:
-        trajectories.extend(_build_trajectories_from_result(_extra_result, _extra_time_rows, args.excluded_vars))
+        trajectories.extend(build_trajectories_from_result(_extra_result, _extra_time_rows, args.excluded_vars,
+                                                           legacy_obs_order=args.legacy_obs_order))
     print(f"Total trajectories across all periods: {len(trajectories)}")
     n_pods = result.index.get_level_values('pod').nunique()
     wandb.log({"n_pods": n_pods})
+
+    if holdout_pods:
+        os.makedirs("output", exist_ok=True)
+        _holdout_path = f"output/holdout_pods_{sweep_run.id}.json"
+        _train_pods_only = _train_meta.get('train_pods') or set()
+        with open(_holdout_path, "w") as _hf:
+            json.dump({
+                "run_id": sweep_run.id,
+                "input": list(args.input),
+                "holdout_frac": args.holdout_frac,
+                "holdout_seed": args.holdout_seed,
+                "n_pods": int(len(_train_pods_only) + len(holdout_pods)),
+                "stratified_by": "mean_val",
+                "split_balance": _train_meta.get('split_balance') or {},
+                "holdout_pods": sorted(holdout_pods),
+            }, _hf, indent=2)
+        print(f"Held out {len(holdout_pods)} pods from training -> {_holdout_path}")
+        wandb.log({"n_holdout_pods": len(holdout_pods)})
+        # Balance of the consumption-stratified split, so a bad draw is visible in W&B
+        # instead of silently shifting val/combined_score.
+        for _k, _v in (_train_meta.get('split_balance') or {}).items():
+            wandb.log({f"holdout/{_k}": _v})
+
     SEED = int(getattr(config, 'seed', 42))
     env_id = "gymnasium_env/EnerConsHouse-v0"
     gym.register(
@@ -286,9 +377,11 @@ def train(config = None):
         entry_point=EnerConsHouse,
         nondeterministic=True,
         max_episode_steps=time_rows.shape[0],
-        kwargs = {"demonstrationsPath": "data/" + args.input[0],
+        kwargs = {"demonstrationsPath": ["data/" + p for p in args.input],
                   "standardize": standardize,
-                  "pun_data": pun_daily,
+                  "pun_data": pun_daily, "n_lags": args.n_lags,
+                  "exclude_pods": holdout_pods,
+                  "legacy_bounds": args.legacy_bounds,
                   "excluded_context_vars": [v for v in args.excluded_vars if v not in ('UTCI', 'UTCI24')],
                   "excluded_dynamic_vars": [v for v in args.excluded_vars if v in ('UTCI', 'UTCI24')]}
     )
@@ -307,6 +400,10 @@ def train(config = None):
     for _e in venv.envs:
         _e.unwrapped.reset_pods_seen()
 
+    # Single source of truth for the dynamic/context split and lag count, matching
+    # EnerConsHouse (val + N lags + present UTCI/UTCI24 + 5 time features).
+    n_dynamic_features = venv.envs[0].unwrapped._n_dynamic
+
     def _n_pods_used_so_far():
         seen_sets = [e.unwrapped.get_pods_seen() for e in venv.envs]
         return len(set().union(*seen_sets))
@@ -320,10 +417,43 @@ def train(config = None):
         post_wrappers=[lambda env, _: RolloutInfoWrapper(env)],
     )
         
+    _meta = result_list[6] if len(result_list) > 6 else {}
+    # gamma discounts per step, so a fixed sweep value means a 4x shorter horizon in
+    # hours on hourly data. Rescale it to hold the physical horizon of the 4-hour
+    # reference constant; scale_gamma is the identity at 6 steps/day, so 4-hour runs
+    # keep the swept value exactly.
+    _steps_per_day = _meta.get('steps_per_day') or 6
+    gamma = gamma_per_step if args.legacy_gamma else scale_gamma(gamma_per_step, _steps_per_day)
+    print(f"[resolution] {describe_resolution(_steps_per_day)}; gamma "
+          f"{gamma_per_step} -> {gamma:.6f}"
+          f"{' (legacy, unscaled)' if args.legacy_gamma else ''}")
     wandb.log({"demonstrations" : ", ".join(args.input)})
     wandb.config.update({"excluded_vars": ",".join(args.excluded_vars) if args.excluded_vars else "none",
-                         "ablation_group": args.wandb_group or "none"}, allow_val_change=True)
+                         "ablation_group": args.wandb_group or "none",
+                         "steps_per_day": _steps_per_day,
+                         "n_lags": _meta.get('n_lags'),
+                         "gamma_per_step": gamma_per_step,
+                         "gamma_effective": gamma,
+                         "legacy_bounds": args.legacy_bounds,
+                         "legacy_gamma": args.legacy_gamma,
+                         "legacy_obs_order": args.legacy_obs_order}, allow_val_change=True)
     
+    _env0 = venv.envs[0].unwrapped
+    _env_bounds = (float(_env0.consumption_low), float(_env0.consumption_high),
+                   float(_env0.action_low), float(_env0.action_high))
+    os.makedirs("output", exist_ok=True)
+    with open(f"output/env_bounds_{sweep_run.id}.json", "w") as _bf:
+        json.dump({"run_id": sweep_run.id, "input": list(args.input),
+                   "steps_per_day": _steps_per_day,
+                   "legacy_bounds": args.legacy_bounds,
+                   "consumption_low": _env_bounds[0], "consumption_high": _env_bounds[1],
+                   "action_low": _env_bounds[2], "action_high": _env_bounds[3]}, _bf, indent=2)
+
+    _env_action_high = float(np.max(venv.action_space.high))
+    _action_scale_max = LEGACY_ACTION_SCALE_MAX * (_env_action_high / LEGACY_ACTION_BOUND)
+    print(f"[resolution] action space +/-{_env_action_high:.3f}, "
+          f"action_scale ceiling {_action_scale_max:.3f}")
+
     learner = PPO(
         n_steps=n_steps,
         env=venv,
@@ -347,19 +477,32 @@ def train(config = None):
         policy_kwargs = dict(
                 activation_fn = gen_activation,
                 action_scale_step = action_scale_step,
+                # The mean-action clamp used to stop at a hardcoded 3.0 against a fixed
+                # +/-3.6 action space. Keep that same share of whatever action space the
+                # environment derived, so the policy's reach scales with the expert's.
+                action_scale_max = _action_scale_max,
                 )
     )
     if use_context_encoder:
         full_obs_dim = venv.observation_space.shape[0]
         context_input_dim = full_obs_dim - n_dynamic_features
         reduced_obs_dim = n_dynamic_features + context_embedding_dim
+        # Take the bounds from the environment rather than re-hardcoding +/-3: the env
+        # widens them to cover the expert distribution, and a narrower box here would
+        # clip the context encoder's view of exactly the high-consumption states the
+        # widening was meant to make reachable.
+        _obs_lo = float(np.min(venv.observation_space.low))
+        _obs_hi = float(np.max(venv.observation_space.high))
         reduced_obs_space = gym.spaces.Box(
-            low=np.full(reduced_obs_dim, -3.0 if standardize else 0.0, dtype=np.float32),
-            high=np.full(reduced_obs_dim, 3.0 if standardize else 1.0, dtype=np.float32),
+            low=np.full(reduced_obs_dim, _obs_lo, dtype=np.float32),
+            high=np.full(reduced_obs_dim, _obs_hi, dtype=np.float32),
         )
         base_shaped_net = BasicShapedRewardNet(
             observation_space=reduced_obs_space,
             action_space=venv.action_space,
+            # State-only reward g(s): Fu et al. 2018 (Sec. 4.1) require this for
+            # dynamics-disentangled, transferable rewards.
+            use_action=False,
             reward_hid_sizes=(reward_size,) * n_hid_layers,
             potential_hid_sizes=(reward_size, reward_size),
             normalize_input_layer=normalize_input_layer,
@@ -381,6 +524,9 @@ def train(config = None):
         reward_net = BasicShapedRewardNet(
             observation_space=venv.observation_space,
             action_space=venv.action_space,
+            # State-only reward g(s): Fu et al. 2018 (Sec. 4.1) require this for
+            # dynamics-disentangled, transferable rewards.
+            use_action=False,
             reward_hid_sizes=(reward_size,) * n_hid_layers,
             potential_hid_sizes=(reward_size, reward_size),
             normalize_input_layer=normalize_input_layer,
@@ -417,8 +563,31 @@ def train(config = None):
     
     _EVAL_INTERVAL = 10 * 60      # seconds (~12-18 evals for a 2-3 h run)
     _last_periodic_eval = [time.time()]
-    _best_score = [float('inf')]  # minimum combined_score seen across all evals
-    _best_step  = [0]             # training step where that minimum was reached
+    # Two running minima, over the same evaluations. They differ only in which profile
+    # correlation the score used: combined_score scores the 4-hour reference blocks (the
+    # sweep's objective, comparable across resolutions), combined_score_1h the data's own
+    # per-step profile. On 4-hour data the two are identical and so are their minima; on
+    # hourly data the 1h one is the stricter reading, so each keeps its own checkpoint.
+    _best_score = [float('inf')]   # minimum combined_score seen across all evals
+    _best_step  = [0]              # training step where that minimum was reached
+    _best_score_1h = [float('inf')]
+    _best_step_1h  = [0]
+
+    def _save_best(tag, run_id):
+        os.makedirs("policies", exist_ok=True)
+        os.makedirs("rewards", exist_ok=True)
+        learner.save(f"policies/best{tag}_{run_id}")
+        torch.save(reward_net, f"rewards/best{tag}_reward_net_{run_id}")
+
+    def _track_best(score, metrics, step):
+        """Update both running minima and checkpoint whichever improved."""
+        if score < _best_score[0]:
+            _best_score[0], _best_step[0] = score, step
+            _save_best("", sweep_run.id)
+        score_1h = metrics.get('combined_score_1h')
+        if score_1h is not None and score_1h < _best_score_1h[0]:
+            _best_score_1h[0], _best_step_1h[0] = score_1h, step
+            _save_best("_1h", sweep_run.id)
 
     def periodic_eval_callback(round_num):
         now = time.time()
@@ -432,13 +601,7 @@ def train(config = None):
                 step = airl_trainer._global_step
                 wandb.log({f"periodic/{k}": v for k, v in metrics.items()}, step=step)
                 wandb.log({"n_pods_used": _n_pods_used_so_far()}, step=step)
-                if score < _best_score[0]:
-                    _best_score[0] = score
-                    _best_step[0]  = step
-                    os.makedirs("policies", exist_ok=True)
-                    learner.save(f"policies/best_{sweep_run.id}")
-                    os.makedirs("rewards", exist_ok=True)
-                    torch.save(reward_net, f"rewards/best_reward_net_{sweep_run.id}")
+                _track_best(score, metrics, step)
             except Exception as e:
                 print(f"[Round {round_num}] Periodic eval failed: {e}")
             _last_periodic_eval[0] = now
@@ -461,17 +624,19 @@ def train(config = None):
         eval_env=_periodic_eval_venv,
     )
     final_step = airl_trainer._global_step
-    if combined_score < _best_score[0]:
-        _best_score[0] = combined_score
-        _best_step[0]  = final_step
-        os.makedirs("policies", exist_ok=True)
-        learner.save(f"policies/best_{sweep_run.id}")
-        os.makedirs("rewards", exist_ok=True)
-        torch.save(reward_net, f"rewards/best_reward_net_{sweep_run.id}")
+    _track_best(combined_score, metrics_dict, final_step)
     wandb.log({"combined_score": combined_score})
     wandb.log(metrics_dict)
     wandb.log({"best_combined_score": _best_score[0], "best_combined_score_step": _best_step[0],
-               "best_policy_path": f"policies/best_{sweep_run.id}.zip"})
+               "best_policy_path": f"policies/best_{sweep_run.id}.zip",
+               "best_combined_score_1h": _best_score_1h[0],
+               "best_combined_score_1h_step": _best_step_1h[0],
+               "best_policy_1h_path": f"policies/best_1h_{sweep_run.id}.zip"})
+    print(f"best combined_score    {_best_score[0]:.4f} @ step {_best_step[0]} "
+          f"-> policies/best_{sweep_run.id}.zip")
+    print(f"best combined_score_1h {_best_score_1h[0]:.4f} @ step {_best_step_1h[0]} "
+          f"-> policies/best_1h_{sweep_run.id}.zip")
+
     _periodic_eval_venv.close()
     del airl_trainer
     gc.collect()
@@ -485,7 +650,9 @@ def train(config = None):
     eval_venv.close()
     plot_consumption_statistics(episode_data, run_name, standardize, result_list)
     if args.validation:
-        val_score, val_metrics = validate_on_period(learner, args.validation, standardize, pun_daily)
+        val_score, val_metrics = validate_on_period(learner, args.validation, standardize, pun_daily,
+                                                    holdout_pods=holdout_pods,
+                                                    env_bounds=_env_bounds)
         if val_score is not None:
             wandb.log({"val/combined_score": val_score})
             wandb.log({"val/" + k: v for k, v in val_metrics.items()})

@@ -257,6 +257,9 @@ if use_context_encoder:
     base_shaped_net = BasicShapedRewardNet(
         observation_space=reduced_obs_space,
         action_space=venv.action_space,
+        # State-only reward g(s): Fu et al. 2018 (Sec. 4.1) require this for
+        # dynamics-disentangled, transferable rewards.
+        use_action=False,
         reward_hid_sizes=(reward_size,) * n_hid_layers,
         potential_hid_sizes=(reward_size, reward_size),
         normalize_input_layer=normalize_input_layer,
@@ -278,6 +281,9 @@ else:
     reward_net = BasicShapedRewardNet(
         observation_space=venv.observation_space,
         action_space=venv.action_space,
+        # State-only reward g(s): Fu et al. 2018 (Sec. 4.1) require this for
+        # dynamics-disentangled, transferable rewards.
+        use_action=False,
         reward_hid_sizes=(reward_size,) * n_hid_layers,
         potential_hid_sizes=(reward_size, reward_size),
         normalize_input_layer=normalize_input_layer,

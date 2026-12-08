@@ -1,5 +1,10 @@
 method: bayes
 metric:
+  # combined_score uses the 4-hour reference-block profile correlation, so it means the
+  # same thing at 4-hour and hourly resolution. train_airl also logs combined_score_1h
+  # (same weights, native per-step correlation) and tracks a separate best/checkpoint for
+  # it; switch this name to optimise that instead, but note it is not comparable to a
+  # 4-hour sweep.
   name: combined_score
   goal: minimize
   target: 0.001
